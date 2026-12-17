@@ -1,0 +1,10 @@
+[package]
+name = "asb-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

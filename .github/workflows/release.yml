@@ -1,0 +1,55 @@
+name: Build & Release ASB
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check & Test workspace
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p asb
+
+      - name: Package ASB-win-x64.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/ASB-win-x64 | Out-Null
+          Copy-Item target/release/ASB.exe dist/ASB-win-x64/ASB.exe
+          $dll = Get-ChildItem target/release/build -Recurse -Filter WebView2Loader.dll -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          if ($dll) { Copy-Item $dll.FullName dist/ASB-win-x64/WebView2Loader.dll }
+          Copy-Item README.md dist/ASB-win-x64/README.md
+          Copy-Item LICENSE dist/ASB-win-x64/LICENSE
+          Compress-Archive -Path dist/ASB-win-x64/* -DestinationPath dist/ASB-win-x64.zip -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASB-win-x64
+          path: dist/ASB-win-x64.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/ASB-win-x64.zip
+          generate_release_notes: true

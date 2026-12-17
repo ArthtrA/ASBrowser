@@ -1,0 +1,20 @@
+[package]
+name = "asb"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ASB"
+path = "src/main.rs"
+
+[dependencies]
+asb-core = { path = "../asb-core" }
+asb-server = { path = "../asb-server" }
+serde_json.workspace = true
+tao.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wry.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

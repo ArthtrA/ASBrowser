@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ASB — 외부 웹사이트 이동 경고</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #080b12 url('/__asb/wallpaper') center center / cover no-repeat;
+    color: #ecf2ff;
+    font-family: "Malgun Gothic", "Segoe UI", system-ui, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(6, 9, 16, 0.78);
+  }
+  .card {
+    position: relative;
+    z-index: 1;
+    max-width: 580px;
+    width: 100%;
+    background: rgba(14, 19, 32, 0.96);
+    border: 1px solid rgba(255, 184, 77, 0.55);
+    border-radius: 16px;
+    padding: 26px 28px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+  }
+  .badge {
+    display: inline-block;
+    font-family: Consolas, "Malgun Gothic", monospace;
+    font-size: 11px;
+    font-weight: 700;
+    color: #ffd166;
+    background: rgba(255, 184, 77, 0.14);
+    border: 1px solid rgba(255, 184, 77, 0.45);
+    border-radius: 999px;
+    padding: 4px 10px;
+    margin-bottom: 12px;
+  }
+  h1 {
+    font-size: 20px;
+    margin-bottom: 10px;
+    color: #fff3d6;
+  }
+  p {
+    font-size: 13.5px;
+    line-height: 1.65;
+    color: #c6d3ec;
+    margin-bottom: 12px;
+  }
+  ul {
+    margin: 0 0 16px 18px;
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: #aebcd8;
+  }
+  .url-box {
+    font-family: Consolas, monospace;
+    font-size: 12px;
+    color: #ffd166;
+    background: rgba(7, 10, 18, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    padding: 10px 12px;
+    word-break: break-all;
+    margin-bottom: 20px;
+  }
+  .actions {
+    display: flex;
+    gap: 10px;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  button {
+    border-radius: 8px;
+    padding: 9px 16px;
+    font-size: 13px;
+    font-family: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid transparent;
+  }
+  #btn-home {
+    background: #223050;
+    color: #e6f0ff;
+    border-color: rgba(120, 160, 255, 0.35);
+  }
+  #btn-home:hover { background: #2d406b; }
+  #btn-proceed {
+    background: rgba(255, 145, 56, 0.18);
+    color: #ffd166;
+    border-color: rgba(255, 184, 77, 0.55);
+  }
+  #btn-proceed:hover {
+    background: rgba(255, 145, 56, 0.32);
+    color: #fff;
+  }
+</style>
+</head>
+<body>
+  <div class="backdrop"></div>
+  <div class="card">
+    <div class="badge">⚠ ASB SECURITY WARNING</div>
+    <h1>외부 온라인 웹사이트로 이동하려고 합니다</h1>
+    <p>
+      <strong>ASB</strong>는 신뢰할 수 있는 로컬 웹앱·웹게임의 최대 성능을 위해 설계된 런타임이며,
+      일반 온라인 웹서핑용 보안 보호 기능이 일반 브라우저보다 약합니다.
+    </p>
+    <ul>
+      <li>피싱·악성 URL 차단(Safe Browsing) 및 광고/추적 차단 확장 기능이 없습니다.</li>
+      <li>CPU 고우선순위(EcoQoS 해제) 및 대용량 메모리 한도가 열려 있어, 악성 스크립트가 PC 자원을 과도하게 점유할 수 있습니다.</li>
+      <li>민감한 금융·계정 로그인이나 출처가 불분명한 사이트는 Chrome/Firefox/Edge 이용을 권장합니다.</li>
+    </ul>
+    <div class="url-box" id="target-url"></div>
+    <div class="actions">
+      <button id="btn-home">ASB 홈으로 돌아가기</button>
+      <button id="btn-proceed">위험을 인지하고 계속 이동</button>
+    </div>
+  </div>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const target = params.get('target') || '';
+    document.getElementById('target-url').textContent = target;
+  </script>
+</body>
+</html>

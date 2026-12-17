@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+/dist/
+
+# Compiled binaries & runtime DLLs (distributed via GitHub Releases)
+/*.exe
+/*.dll
+
+# Runtime logs & user custom wallpaper overrides
+/*.log
+/wallpaper.*
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

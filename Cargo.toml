@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/asb-core",
+    "crates/asb-server",
+    "crates/asb",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+ahash = "0.8"
+bytes = "1.10"
+hashbrown = "0.15"
+http-body-util = "0.1"
+hyper = { version = "1.6", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+parking_lot = "0.12"
+serde_json = "1.0"
+tao = "0.32"
+tokio = { version = "1.44", features = ["fs", "rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
+] }
+wry = { version = "0.50", features = ["devtools"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

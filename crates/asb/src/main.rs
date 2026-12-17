@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use asb_core::{apply_game_mode_tuning, boost_descendant_processes};
+use asb_core::{
+    apply_game_mode_tuning, boost_descendant_processes, create_hardlink_snapshot,
+    dedupe_download_path, resolve_download_dir, resolve_portable_data_root,
+    restore_latest_snapshot,
+};
 use asb_server::{spawn_asb_home_server, spawn_local_app_server, spawn_risu_proxy, ProxyState};
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +34,12 @@ enum UserEvent {
     OpenLocalFile(PathBuf),
     PickFile,
     GoHome,
+    SnapshotNow,
+    DownloadDone {
+        filename: String,
+        dir: String,
+        success: bool,
+    },
 }
 
 enum LaunchTarget {
@@ -41,6 +51,9 @@ enum LaunchTarget {
 
 struct CliConfig {
     target: LaunchTarget,
+    data_dir: Option<PathBuf>,
+    download_dir: Option<PathBuf>,
+    restore_latest: bool,
     ram_cache_mb: usize,
     vram_mb: usize,
     raster_threads: usize,
@@ -68,6 +81,9 @@ fn generate_ipc_token() -> String {
 fn parse_cli() -> CliConfig {
     let mut cfg = CliConfig {
         target: LaunchTarget::Home,
+        data_dir: None,
+        download_dir: None,
+        restore_latest: false,
         ram_cache_mb: 4096,
         vram_mb: 6144,
         raster_threads: 8,
@@ -93,6 +109,19 @@ fn parse_cli() -> CliConfig {
                 if let Some(v) = args.next() {
                     cfg.target = LaunchTarget::LocalHtmlFile(PathBuf::from(v));
                 }
+            }
+            "--data-dir" => {
+                if let Some(v) = args.next() {
+                    cfg.data_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--download-dir" => {
+                if let Some(v) = args.next() {
+                    cfg.download_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--restore-latest" => {
+                cfg.restore_latest = true;
             }
             "--ram-mb" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
@@ -164,6 +193,7 @@ fn build_unleashed_chromium_args(cfg: &CliConfig) -> String {
             cfg.v8_heap_mb
         ),
         "--disk-cache-size=4294967296".to_string(),
+        "--unlimited-storage".to_string(),
         "--autoplay-policy=no-user-gesture-required".to_string(),
         "--disable-extensions".to_string(),
         "--disable-sync".to_string(),
@@ -187,15 +217,6 @@ fn resolve_exe_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn resolve_profile_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("ASB").join("Profile");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
 }
 
 fn url_encode_component(s: &str) -> String {
@@ -472,6 +493,27 @@ fn main() {
     let log_path = exe_dir.join("asb.log");
     let _ = std::fs::write(&log_path, "");
 
+    let (data_root, is_portable) = resolve_portable_data_root(&exe_dir, cfg.data_dir.as_deref());
+    let profile_dir = data_root.join("Profile");
+    let snapshots_dir = data_root.join("snapshots");
+    let download_dir = resolve_download_dir(cfg.download_dir.as_deref());
+    let _ = std::fs::create_dir_all(&profile_dir);
+
+    let mut restore_note: Option<String> = None;
+    if cfg.restore_latest {
+        match restore_latest_snapshot(&profile_dir, &snapshots_dir) {
+            Ok(restored) => {
+                restore_note = Some(format!(
+                    "Restored latest Vault snapshot: {}",
+                    restored.display()
+                ));
+            }
+            Err(err) => {
+                restore_note = Some(format!("Vault restore skipped: {err}"));
+            }
+        }
+    }
+
     let (home_url, home_state) = match spawn_asb_home_server(
         HOME_HTML,
         WARN_HTML,
@@ -491,6 +533,20 @@ fn main() {
                     tune.timer_1ms_applied
                 ),
             );
+            srv.state.push_log(
+                "INFO",
+                "VAULT",
+                &format!(
+                    "Profile: {} (portable={}) | Snapshots: {} | Downloads: {}",
+                    profile_dir.display(),
+                    is_portable,
+                    snapshots_dir.display(),
+                    download_dir.display()
+                ),
+            );
+            if let Some(note) = restore_note.take() {
+                srv.state.push_log("INFO", "VAULT", &note);
+            }
             (format!("http://{}/", srv.listen_addr), Some(srv.state))
         }
         Err(err) => {
@@ -545,6 +601,7 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy_ipc = event_loop.create_proxy();
     let proxy_dnd = event_loop.create_proxy();
+    let proxy_dl = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
         .with_title(&initial_title)
@@ -552,17 +609,49 @@ fn main() {
         .build(&event_loop)
         .expect("Failed to create ASB window");
 
-    let profile_dir = resolve_profile_dir();
-    let mut web_context = wry::WebContext::new(Some(profile_dir));
+    let mut web_context = wry::WebContext::new(Some(profile_dir.clone()));
     let turbo_js = include_str!("turbo_inject.js").replace("__ASB_IPC_TOKEN__", &ipc_token);
 
     let expected_token = ipc_token.clone();
     let sec_log_state = home_state.clone();
+    let dl_dir_for_start = download_dir.clone();
+    let dl_log_state = home_state.clone();
 
     let mut builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(&initial_url)
         .with_devtools(true)
         .with_initialization_script(&turbo_js)
+        .with_download_started_handler(move |_url, dest_path| {
+            let final_path = dedupe_download_path(&dl_dir_for_start, dest_path);
+            if let Some(ref st) = dl_log_state {
+                st.push_log(
+                    "INFO",
+                    "DOWNLOAD",
+                    &format!("Downloading -> {}", final_path.display()),
+                );
+            }
+            *dest_path = final_path;
+            true
+        })
+        .with_download_completed_handler(move |_url, saved_path, success| {
+            let (filename, dir) = match saved_path {
+                Some(ref p) => (
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                        .to_string(),
+                    p.parent()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default(),
+                ),
+                None => ("file".to_string(), String::new()),
+            };
+            let _ = proxy_dl.send_event(UserEvent::DownloadDone {
+                filename,
+                dir,
+                success,
+            });
+        })
         .with_ipc_handler(move |req| {
             let body = req.body();
             let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
@@ -592,6 +681,9 @@ fn main() {
                 Some("home") => {
                     let _ = proxy_ipc.send_event(UserEvent::GoHome);
                 }
+                Some("snapshot") => {
+                    let _ = proxy_ipc.send_event(UserEvent::SnapshotNow);
+                }
                 _ => {}
             }
         })
@@ -616,10 +708,14 @@ fn main() {
             .with_browser_accelerator_keys(true);
     }
 
-    let webview = builder
-        .build(&window)
-        .expect("Failed to initialize ASB WebView2 runtime");
-    let _ = webview.focus();
+    let mut webview = Some(
+        builder
+            .build(&window)
+            .expect("Failed to initialize ASB WebView2 runtime"),
+    );
+    if let Some(ref wv) = webview {
+        let _ = wv.focus();
+    }
 
     router.log("INFO", "HOST", &format!("ASB live -> {initial_url}"));
     info!(url = %initial_url, "ASB live");
@@ -633,14 +729,18 @@ fn main() {
                     *list = router.all_states();
                 }
                 window.set_title(&title);
-                let _ = webview.load_url(&url);
-                let _ = webview.focus();
+                if let Some(ref wv) = webview {
+                    let _ = wv.load_url(&url);
+                    let _ = wv.focus();
+                }
             }
             Event::UserEvent(UserEvent::ProceedExternal(target)) => {
                 let (url, title) = router.resolve_address_input(&target, true);
                 window.set_title(&title);
-                let _ = webview.load_url(&url);
-                let _ = webview.focus();
+                if let Some(ref wv) = webview {
+                    let _ = wv.load_url(&url);
+                    let _ = wv.focus();
+                }
             }
             Event::UserEvent(UserEvent::OpenLocalFile(path)) => {
                 let url = router.resolve_local_file(&path);
@@ -652,8 +752,10 @@ fn main() {
                     .and_then(|s| s.to_str())
                     .unwrap_or("Local App");
                 window.set_title(&format!("ASB — {label}"));
-                let _ = webview.load_url(&url);
-                let _ = webview.focus();
+                if let Some(ref wv) = webview {
+                    let _ = wv.load_url(&url);
+                    let _ = wv.focus();
+                }
             }
             Event::UserEvent(UserEvent::PickFile) => {
                 if let Some(path) = open_html_file_dialog() {
@@ -666,26 +768,89 @@ fn main() {
                         .and_then(|s| s.to_str())
                         .unwrap_or("Local App");
                     window.set_title(&format!("ASB — {label}"));
-                    let _ = webview.load_url(&url);
-                    let _ = webview.focus();
+                    if let Some(ref wv) = webview {
+                        let _ = wv.load_url(&url);
+                        let _ = wv.focus();
+                    }
                 }
             }
             Event::UserEvent(UserEvent::GoHome) => {
                 window.set_title("ASB");
-                let _ = webview.load_url(&router.home_url);
-                let _ = webview.focus();
+                if let Some(ref wv) = webview {
+                    let _ = wv.load_url(&router.home_url);
+                    let _ = wv.focus();
+                }
+            }
+            Event::UserEvent(UserEvent::SnapshotNow) => {
+                let msg = match create_hardlink_snapshot(&profile_dir, &snapshots_dir, 5) {
+                    Some(rep) => {
+                        let m = format!(
+                            "금고 스냅샷 완료 ({}링크/{}복사, {:.0}ms)",
+                            rep.hardlinked_files, rep.copied_files, rep.elapsed_ms
+                        );
+                        router.log("INFO", "VAULT", &m);
+                        m
+                    }
+                    None => "스냅샷할 저장 데이터(IndexedDB/LocalStorage)가 아직 없습니다".to_string(),
+                };
+                if let Some(ref wv) = webview {
+                    let js = format!(
+                        "window.dispatchEvent(new CustomEvent('__asb_toast', {{ detail: {} }}));",
+                        serde_json::to_string(&msg).unwrap_or_else(|_| "\"OK\"".into())
+                    );
+                    let _ = wv.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(UserEvent::DownloadDone {
+                filename,
+                dir,
+                success,
+            }) => {
+                let msg = if success {
+                    router.log("INFO", "DOWNLOAD", &format!("Saved {filename} in {dir}"));
+                    format!("다운로드 완료: {filename}  ({dir})")
+                } else {
+                    router.log("WARN", "DOWNLOAD", &format!("Download failed: {filename}"));
+                    format!("다운로드 실패: {filename}")
+                };
+                if let Some(ref wv) = webview {
+                    let js = format!(
+                        "window.dispatchEvent(new CustomEvent('__asb_toast', {{ detail: {} }}));",
+                        serde_json::to_string(&msg).unwrap_or_else(|_| "\"OK\"".into())
+                    );
+                    let _ = wv.evaluate_script(&js);
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                // Close WebView first so IndexedDB/LevelDB flushes cleanly, then take a sub-second
+                // NTFS hardlink rolling snapshot (keeps 5 most recent intact generations).
+                webview.take();
+                std::thread::sleep(Duration::from_millis(250));
+                if let Some(rep) = create_hardlink_snapshot(&profile_dir, &snapshots_dir, 5) {
+                    router.log(
+                        "INFO",
+                        "VAULT",
+                        &format!(
+                            "Exit snapshot saved -> {} ({} hardlinked, {} copied, {:.1}ms)",
+                            rep.snapshot_dir.display(),
+                            rep.hardlinked_files,
+                            rep.copied_files,
+                            rep.elapsed_ms
+                        ),
+                    );
+                }
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
                 event: WindowEvent::Focused(true),
                 ..
             } => {
-                let _ = webview.focus();
+                if let Some(ref wv) = webview {
+                    let _ = wv.focus();
+                }
             }
             _ => {}
         }

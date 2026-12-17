@@ -14,6 +14,12 @@
 * **인프로세스 Rust 멀티GB RAM 가속 서버 (`asb-server`)**
   * **로컬 Twine / HTML5 게임 자동 서버**: `.html` 파일을 열거나 창에 드래그앤드롭하면 디렉터리별 **고정 로컬 포트(`18000~27999`) + 4GB RAM 캐시**로 서빙해 `file://` 제약을 없애고 **`localStorage`/`IndexedDB` 세이브를 영구 유지**
   * **로컬 웹앱(RisuBard `localhost:7777` 등) 가속 프록시**: 불변 에셋(`/api/asset/*`, `/assets/*`, `/lua/*`)과 무거운 목록/채팅 조회를 Rust RAM 캐시로 가속하고, 쓰기/삭제 시 안전 무효화 (WebSocket/SSE 제로 버퍼링 직통)
+* **3중 영구 저장 금고 (Permanent Storage Vault)**
+  * **포터블 저장소 (`ASB.exe` 옆 `data\Profile`)**: RisuAI(`risuai.net`), Twine 등의 IndexedDB·LocalStorage·OPFS 데이터를 OS 임시 폴더가 아닌 실행 파일 옆 고정 폴더에 저장해 폴더 통째로 백업·이동 가능 (`--data-dir`로 변경 가능)
+  * **자동 삭제 방지 (Persistent Storage)**: `--unlimited-storage` + 페이지 로드 시 `navigator.storage.persist()` 자동 승격으로 디스크 여유 부족 시 브라우저가 임의로 저장소를 비우는 현상(LRU Eviction) 방지
+  * **NTFS 하드링크 5세대 자동 스냅샷 (`data\snapshots\`)**: 종료 시마다(또는 `F1` HUD의 `Snapshot` 버튼으로 수동) IndexedDB·LocalStorage를 추가 디스크 용량을 거의 쓰지 않는 NTFS 하드링크로 1초 이내 백업. DB가 꼬여도 `ASB.exe --restore-latest`로 직전 정상 상태로 즉시 복구
+* **다운로드 관리**
+  * 웹앱에서 내보낸 백업/봇/세이브 파일은 기본적으로 Windows 기본 **`다운로드` 폴더(`%USERPROFILE%\Downloads`)**에 저장되며, 동일 파일명 자동 번호 부여 및 화면 우측 하단 알림 토스트 표시 (`--download-dir`로 변경 가능)
 * **몰입형 풀스크린 UI**
   * 콘솔창 없는 순수 Windows GUI 실행 파일 (`ASB.exe`)
   * 기본 다크 미니멀 배경화면 홈 (`ASB.exe` 옆에 `wallpaper.png`/`jpg`/`webp`를 두면 커스텀 배경화면 적용)
@@ -47,7 +53,14 @@
 # 메모리/GPU/디버거 튜닝 옵션
 .\ASB.exe --ram-mb 8192 --vram-mb 6144 --raster-threads 12 --v8-heap-mb 16384
 .\ASB.exe --debug-port 9222   # 필요 시 로컬 CDP 원격 디버깅 활성화
+
+# 영구 저장 금고(Vault) & 다운로드 폴더 옵션
+.\ASB.exe --restore-latest                   # 직전 정상 스냅샷으로 IndexedDB/LocalStorage 즉시 복구
+.\ASB.exe --data-dir "D:\ASB_Vault"          # 프로필·스냅샷 저장 경로 변경
+.\ASB.exe --download-dir "D:\Downloads"      # 다운로드 저장 경로 변경
 ```
+
+> **참고 (Windows SmartScreen):** 코드 서명 인증서가 없는 오픈소스 빌드이므로 최초 실행 시 Windows Defender SmartScreen 경고가 표시될 수 있습니다. **`추가 정보` → `실행`**을 클릭하면 정상 실행됩니다.
 
 ---
 

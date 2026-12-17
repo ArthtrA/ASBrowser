@@ -411,6 +411,30 @@
         .line-err { color: #ff7b89; }
         .line-warn { color: #ffd166; }
         .line-info { color: #c7d9ff; }
+        .toast {
+          position: fixed;
+          right: 16px;
+          bottom: 16px;
+          max-width: min(460px, 86vw);
+          padding: 9px 14px;
+          border-radius: 9px;
+          background: rgba(10, 15, 28, 0.94);
+          border: 1px solid rgba(106, 164, 255, 0.55);
+          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+          color: #e9f2ff;
+          font-family: "Malgun Gothic", "Segoe UI", Consolas, sans-serif;
+          font-size: 12px;
+          line-height: 1.45;
+          word-break: break-all;
+          pointer-events: none;
+          opacity: 0;
+          transform: translateY(10px);
+          transition: opacity 0.18s ease, transform 0.18s ease;
+        }
+        .toast.show {
+          opacity: 1;
+          transform: translateY(0);
+        }
       </style>
 
       <div class="top-trigger" id="top-trigger"></div>
@@ -451,6 +475,7 @@
             <button class="sm-btn" id="btn-click">Click Trace</button>
             <button class="sm-btn" id="btn-gc">GC</button>
             <button class="sm-btn" id="btn-clear">Cache Clear</button>
+            <button class="sm-btn" id="btn-snap" title="IndexedDB/LocalStorage 즉시 하드링크 스냅샷 저장">Snapshot</button>
           </div>
         </div>
       </div>
@@ -470,6 +495,8 @@
         </div>
         <div class="drawer-body" id="log-body"></div>
       </div>
+
+      <div class="toast" id="asb-toast"></div>
     `;
 
     const topTrigger = shadow.getElementById('top-trigger');
@@ -493,8 +520,25 @@
     const btnClick = shadow.getElementById('btn-click');
     const btnGc = shadow.getElementById('btn-gc');
     const btnClear = shadow.getElementById('btn-clear');
+    const btnSnap = shadow.getElementById('btn-snap');
+    const toastEl = shadow.getElementById('asb-toast');
     const navHud = shadow.getElementById('nav-hud');
     const navLog = shadow.getElementById('nav-log');
+
+    let toastTimer = null;
+    function showToast(msg) {
+      if (!msg) return;
+      toastEl.textContent = msg;
+      toastEl.classList.add('show');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        toastEl.classList.remove('show');
+      }, 4500);
+    }
+
+    window.addEventListener('__asb_toast', (e) => {
+      if (e && e.detail) showToast(String(e.detail));
+    });
 
     if (isExternalWeb) {
       extBadge.classList.add('show');
@@ -685,6 +729,10 @@
       if (isLocalAsbHost) fetch('/__asb/clear-cache', { method: 'POST' }).catch(() => {});
     };
 
+    btnSnap.onclick = () => {
+      sendIpc({ cmd: 'snapshot' });
+    };
+
     window.addEventListener('keydown', (e) => {
       if ((e.ctrlKey && e.key.toLowerCase() === 'l') || (e.altKey && e.key.toLowerCase() === 'd') || e.key === 'F6') {
         e.preventDefault();
@@ -763,6 +811,14 @@
     imgObserver.observe(document.documentElement, { childList: true, subtree: true });
     mountAsbOverlay();
     bindWarningPageButtons();
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage
+        .persist()
+        .then((granted) => {
+          pushJsLog('INFO', 'VAULT', `navigator.storage.persist() -> ${granted}`);
+        })
+        .catch(() => {});
+    }
     pushJsLog('INFO', 'BOOT', `ASB initialized on ${location.href}`);
   }
 

@@ -2,6 +2,9 @@
 /target/
 /dist/
 
+# Portable user data & vault snapshots (NEVER commit personal profiles/saves!)
+/data/
+
 # Compiled binaries & runtime DLLs (distributed via GitHub Releases)
 /*.exe
 /*.dll

@@ -3,7 +3,10 @@ use bytes::Bytes;
 use hashbrown::HashMap;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, HOST, UPGRADE};
+use hyper::header::{
+    HeaderName, HeaderValue, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, HOST, RANGE, UPGRADE,
+};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -20,8 +23,9 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tracing::{info, warn};
 
 type BoxBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
@@ -139,6 +143,240 @@ impl RamHttpCache {
     }
 }
 
+/// Multi-gigabyte in-process Rust Virtual Blob Store that bypasses Chromium's hardcoded
+/// ~500 MB `BlobMemoryController` ceiling (`net::ERR_BLOB_OUT_OF_MEMORY`).
+/// Stores uploaded blobs as chunked `Bytes` (zero reallocation during upload, O(1) zero-copy
+/// single-chunk slicing) and supports HTTP `Range` (`206 Partial Content`) for `<video>`.
+pub struct AsbBlobEntry {
+    chunks: Vec<Bytes>,
+    offsets: Vec<usize>,
+    total_len: usize,
+    ready: bool,
+    notify: Arc<Notify>,
+}
+
+impl AsbBlobEntry {
+    fn new_pending() -> Self {
+        Self {
+            chunks: Vec::new(),
+            offsets: Vec::new(),
+            total_len: 0,
+            ready: false,
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.offsets.push(self.total_len);
+        self.total_len += chunk.len();
+        self.chunks.push(chunk);
+    }
+
+    fn finish(&mut self) {
+        self.ready = true;
+        self.notify.notify_waiters();
+    }
+
+    fn slice(&self, start: usize, end: usize) -> Bytes {
+        let s = start.min(self.total_len);
+        let e = end.min(self.total_len).max(s);
+        if s == e || self.chunks.is_empty() {
+            return Bytes::new();
+        }
+        let idx = match self.offsets.binary_search(&s) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let c_start = self.offsets[idx];
+        let c_end = c_start + self.chunks[idx].len();
+        if e <= c_end {
+            // Fast path: O(1) zero-copy reference-counted slice inside a single chunk!
+            return self.chunks[idx].slice((s - c_start)..(e - c_start));
+        }
+        let mut out = Vec::with_capacity(e - s);
+        let mut cur = s;
+        let mut ci = idx;
+        while cur < e && ci < self.chunks.len() {
+            let cs = self.offsets[ci];
+            let chunk = &self.chunks[ci];
+            let ce = cs + chunk.len();
+            let take_s = cur - cs;
+            let take_e = e.min(ce) - cs;
+            out.extend_from_slice(&chunk[take_s..take_e]);
+            cur = cs + take_e;
+            ci += 1;
+        }
+        Bytes::from(out)
+    }
+}
+
+pub struct AsbBlobStore {
+    entries: HashMap<String, AsbBlobEntry, RandomState>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl AsbBlobStore {
+    pub fn new(max_mb: usize) -> Self {
+        Self {
+            entries: HashMap::with_hasher(RandomState::new()),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes: max_mb.max(4096) * 1024 * 1024,
+        }
+    }
+
+    pub fn append_chunk(&mut self, id: &str, chunk: Bytes) -> Result<usize, String> {
+        let add = chunk.len();
+        while self.total_bytes + add > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if oldest == id {
+                self.order.push_back(oldest);
+                break;
+            }
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.total_len);
+                removed.notify.notify_waiters();
+            }
+        }
+        if self.total_bytes + add > self.max_bytes {
+            return Err("ASB Blob Store memory cap reached".to_string());
+        }
+        let is_new = !self.entries.contains_key(id);
+        let entry = self
+            .entries
+            .entry(id.to_string())
+            .or_insert_with(AsbBlobEntry::new_pending);
+        if is_new {
+            self.order.push_back(id.to_string());
+        }
+        entry.push_chunk(chunk);
+        self.total_bytes += add;
+        Ok(entry.total_len)
+    }
+
+    pub fn finish(&mut self, id: &str) -> usize {
+        let entry = self
+            .entries
+            .entry(id.to_string())
+            .or_insert_with(AsbBlobEntry::new_pending);
+        entry.finish();
+        entry.total_len
+    }
+
+    pub fn get_waiter_or_slice(
+        &mut self,
+        id: &str,
+        slice_start: usize,
+        slice_end: Option<usize>,
+        range_req: Option<(Option<usize>, Option<usize>)>,
+    ) -> Result<BlobSliceResp, Arc<Notify>> {
+        let entry = self
+            .entries
+            .entry(id.to_string())
+            .or_insert_with(AsbBlobEntry::new_pending);
+        if !entry.ready {
+            return Err(entry.notify.clone());
+        }
+        let s0 = slice_start.min(entry.total_len);
+        let s1 = slice_end
+            .unwrap_or(entry.total_len)
+            .min(entry.total_len)
+            .max(s0);
+        let virt_len = s1 - s0;
+        if let Some((r_start, r_end)) = range_req {
+            if virt_len == 0 {
+                return Ok(BlobSliceResp {
+                    bytes: Bytes::new(),
+                    virt_len: 0,
+                    range: None,
+                });
+            }
+            let (rs, re) = match (r_start, r_end) {
+                (Some(a), Some(b)) => (a.min(virt_len.saturating_sub(1)), b.min(virt_len - 1)),
+                (Some(a), None) => (a.min(virt_len.saturating_sub(1)), virt_len - 1),
+                (None, Some(suffix)) => {
+                    let take = suffix.min(virt_len);
+                    (virt_len - take, virt_len - 1)
+                }
+                (None, None) => (0, virt_len - 1),
+            };
+            let re = re.max(rs);
+            let bytes = entry.slice(s0 + rs, s0 + re + 1);
+            return Ok(BlobSliceResp {
+                bytes,
+                virt_len,
+                range: Some((rs, re)),
+            });
+        }
+        let bytes = entry.slice(s0, s1);
+        Ok(BlobSliceResp {
+            bytes,
+            virt_len,
+            range: None,
+        })
+    }
+
+    pub fn clear_prefix(&mut self, prefix: &str) -> (usize, usize) {
+        let keys: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        let mut freed_bytes = 0usize;
+        let count = keys.len();
+        for k in keys {
+            if let Some(removed) = self.entries.remove(&k) {
+                freed_bytes += removed.total_len;
+                self.total_bytes = self.total_bytes.saturating_sub(removed.total_len);
+                removed.notify.notify_waiters();
+            }
+        }
+        self.order.retain(|k| !k.starts_with(prefix));
+        (count, freed_bytes)
+    }
+
+    pub fn used_mb(&self) -> f64 {
+        self.total_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+pub struct BlobSliceResp {
+    bytes: Bytes,
+    virt_len: usize,
+    range: Option<(usize, usize)>,
+}
+
+fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_http_range(header_val: &str) -> Option<(Option<usize>, Option<usize>)> {
+    let rest = header_val.trim().strip_prefix("bytes=")?;
+    let first = rest.split(',').next()?.trim();
+    let (a, b) = first.split_once('-')?;
+    let start = if a.is_empty() { None } else { a.parse().ok() };
+    let end = if b.is_empty() { None } else { b.parse().ok() };
+    if start.is_none() && end.is_none() {
+        return None;
+    }
+    Some((start, end))
+}
+
 #[derive(Clone)]
 pub enum BackendMode {
     ProxyUpstream(String),
@@ -154,6 +392,7 @@ pub enum BackendMode {
 pub struct ProxyState {
     pub mode: BackendMode,
     pub cache: Mutex<RamHttpCache>,
+    pub blobs: Mutex<AsbBlobStore>,
     pub client: Client<HttpConnector, Incoming>,
     pub cache_hits: AtomicU64,
     pub cache_misses: AtomicU64,
@@ -215,6 +454,7 @@ impl ProxyState {
 
     pub fn stats_json(&self) -> String {
         let (items, used_mb, max_mb) = self.cache.lock().stats();
+        let blob_mb = self.blobs.lock().used_mb();
         let hits = self.cache_hits.load(Ordering::Relaxed);
         let misses = self.cache_misses.load(Ordering::Relaxed);
         let ram_mb_served = self.bytes_from_ram.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
@@ -231,8 +471,8 @@ impl ProxyState {
             BackendMode::HomeScreen { .. } => "ASB Home".to_string(),
         };
         format!(
-            "{{\"items\":{},\"usedMb\":{:.1},\"maxMb\":{:.0},\"hits\":{},\"misses\":{},\"hitRate\":{:.1},\"servedMb\":{:.1},\"boostedPids\":{},\"target\":\"{}\"}}",
-            items, used_mb, max_mb, hits, misses, hit_rate, ram_mb_served, boosted, target_label
+            "{{\"items\":{},\"usedMb\":{:.1},\"maxMb\":{:.0},\"blobMb\":{:.1},\"hits\":{},\"misses\":{},\"hitRate\":{:.1},\"servedMb\":{:.1},\"boostedPids\":{},\"target\":\"{}\"}}",
+            items, used_mb, max_mb, blob_mb, hits, misses, hit_rate, ram_mb_served, boosted, target_label
         )
     }
 }
@@ -369,6 +609,7 @@ fn spawn_asb_server(
                 let state = Arc::new(ProxyState {
                     mode,
                     cache: Mutex::new(RamHttpCache::new(ram_cache_mb)),
+                    blobs: Mutex::new(AsbBlobStore::new(ram_cache_mb.saturating_mul(2).max(8192))),
                     client,
                     cache_hits: AtomicU64::new(0),
                     cache_misses: AtomicU64::new(0),
@@ -689,6 +930,160 @@ async fn handle_request(
             .unwrap());
     }
 
+    // 1b. ASB Unlimited Virtual Blob Store endpoints (bypasses Chromium's ~500MB Blob quota)
+    if path.starts_with("/__asb/blob/") {
+        let query = req.uri().query().unwrap_or("").to_string();
+        if path == "/__asb/blob/chunk" && req.method() == Method::POST {
+            let id = parse_query_param(&query, "id").unwrap_or("");
+            if id.is_empty() {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(full_body(Bytes::from("missing id")))
+                    .unwrap());
+            }
+            let body = req.into_body().collect().await?.to_bytes();
+            let res = state.blobs.lock().append_chunk(id, body);
+            return match res {
+                Ok(_) => Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .body(full_body(Bytes::from("ok")))
+                    .unwrap()),
+                Err(e) => {
+                    state.push_log("WARN", "BLOB", &e);
+                    Ok(Response::builder()
+                        .status(StatusCode::INSUFFICIENT_STORAGE)
+                        .body(full_body(Bytes::from(e)))
+                        .unwrap())
+                }
+            };
+        }
+        if path == "/__asb/blob/finish" && req.method() == Method::POST {
+            let id = parse_query_param(&query, "id").unwrap_or("");
+            if id.is_empty() {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(full_body(Bytes::from("missing id")))
+                    .unwrap());
+            }
+            let total = state.blobs.lock().finish(id);
+            if total >= 1024 * 1024 {
+                state.push_log(
+                    "INFO",
+                    "BLOB",
+                    &format!(
+                        "Stored virtual blob {} ({:.1} MB) in Rust RAM (Chromium 500MB limit bypassed)",
+                        id,
+                        total as f64 / (1024.0 * 1024.0)
+                    ),
+                );
+            }
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(full_body(Bytes::from("ok")))
+                .unwrap());
+        }
+        if path == "/__asb/blob/clear" && req.method() == Method::POST {
+            let ns = parse_query_param(&query, "ns").unwrap_or("");
+            if !ns.is_empty() {
+                let (cnt, freed) = state.blobs.lock().clear_prefix(ns);
+                if cnt > 0 {
+                    state.push_log(
+                        "INFO",
+                        "BLOB",
+                        &format!(
+                            "Released {} virtual blobs ({:.1} MB) for page {}",
+                            cnt,
+                            freed as f64 / (1024.0 * 1024.0),
+                            ns
+                        ),
+                    );
+                }
+            }
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(full_body(Bytes::from("ok")))
+                .unwrap());
+        }
+        if path == "/__asb/blob/get" && (req.method() == Method::GET || req.method() == Method::HEAD) {
+            let is_head = req.method() == Method::HEAD;
+            let id = parse_query_param(&query, "id").unwrap_or("").to_string();
+            if id.is_empty() {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(full_body(Bytes::from("missing id")))
+                    .unwrap());
+            }
+            let s_start: usize = parse_query_param(&query, "start")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let s_end: Option<usize> = parse_query_param(&query, "end").and_then(|v| v.parse().ok());
+            let mime = parse_query_param(&query, "type")
+                .map(percent_decode)
+                .filter(|m| !m.is_empty() && !m.contains('\r') && !m.contains('\n'))
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let range_req = req
+                .headers()
+                .get(RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_range);
+
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let slice_resp = loop {
+                let waiter = {
+                    let mut store = state.blobs.lock();
+                    match store.get_waiter_or_slice(&id, s_start, s_end, range_req) {
+                        Ok(resp) => break Some(resp),
+                        Err(notify) => notify,
+                    }
+                };
+                let now = Instant::now();
+                if now >= deadline {
+                    break None;
+                }
+                let _ = tokio::time::timeout(deadline - now, waiter.notified()).await;
+            };
+
+            let Some(resp) = slice_resp else {
+                return Ok(Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(full_body(Bytes::from("ASB virtual blob timed out or missing")))
+                    .unwrap());
+            };
+
+            let ct = HeaderValue::from_str(&mime)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            let body_len = resp.bytes.len();
+            state
+                .bytes_from_ram
+                .fetch_add(body_len as u64, Ordering::Relaxed);
+            let body = if is_head { Bytes::new() } else { resp.bytes };
+
+            if let Some((rs, re)) = resp.range {
+                return Ok(Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(CONTENT_TYPE, ct)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(
+                        CONTENT_RANGE,
+                        format!("bytes {}-{}/{}", rs, re, resp.virt_len),
+                    )
+                    .header(CONTENT_LENGTH, body_len.to_string())
+                    .header(CACHE_CONTROL, "private, max-age=3600")
+                    .body(full_body(body))
+                    .unwrap());
+            }
+
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, ct)
+                .header(ACCEPT_RANGES, "bytes")
+                .header(CONTENT_LENGTH, body_len.to_string())
+                .header(CACHE_CONTROL, "private, max-age=3600")
+                .body(full_body(body))
+                .unwrap());
+        }
+    }
+
     // 2. Home screen, external-site warning interstitial, or local static web game/app mode
     let upstream_authority = match &state.mode {
         BackendMode::HomeScreen {
@@ -987,4 +1382,49 @@ async fn handle_websocket_upgrade(
     }
 
     Ok(client_resp_builder.body(full_body(Bytes::new())).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_store_chunked_zero_copy_and_ranges() {
+        let mut store = AsbBlobStore::new(4096);
+        store.append_chunk("p1_1", Bytes::from_static(b"0123456789")).unwrap();
+        store.append_chunk("p1_1", Bytes::from_static(b"abcdefghij")).unwrap();
+        assert_eq!(store.finish("p1_1"), 20);
+
+        // Single-chunk zero-copy slice
+        let r1 = store.get_waiter_or_slice("p1_1", 2, Some(7), None).ok().unwrap();
+        assert_eq!(&r1.bytes[..], b"23456");
+        assert_eq!(r1.virt_len, 5);
+
+        // Cross-chunk slice
+        let r2 = store.get_waiter_or_slice("p1_1", 8, Some(13), None).ok().unwrap();
+        assert_eq!(&r2.bytes[..], b"89abc");
+        assert_eq!(r2.virt_len, 5);
+
+        // HTTP Range request within sub-slice
+        let r3 = store
+            .get_waiter_or_slice("p1_1", 5, Some(15), Some((2, Some(6)).into_range()))
+            .ok()
+            .unwrap();
+        assert_eq!(&r3.bytes[..], b"789ab");
+        assert_eq!(r3.range, Some((2, 6)));
+        assert_eq!(r3.virt_len, 10);
+
+        let (cnt, freed) = store.clear_prefix("p1_");
+        assert_eq!(cnt, 1);
+        assert_eq!(freed, 20);
+    }
+
+    trait RangePair {
+        fn into_range(self) -> (Option<usize>, Option<usize>);
+    }
+    impl RangePair for (usize, Option<usize>) {
+        fn into_range(self) -> (Option<usize>, Option<usize>) {
+            (Some(self.0), self.1)
+        }
+    }
 }

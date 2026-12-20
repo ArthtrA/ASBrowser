@@ -11,7 +11,8 @@
 * **하드웨어 가속 리미트 해제 (`asb`)**
   * 외장 고성능 GPU 강제(`--force-high-performance-gpu`), ANGLE D3D11 + GPU/OOP 래스터화 + WebGPU + 6GB GPU 타일 예산 + 8개 병렬 래스터 스레드 + 16GB V8 힙·128MB Nursery + 4GB 디스크 캐시
   * 백그라운드/창 가림 타이머 스로틀링, 확장프로그램, 동기화 오버헤드 제거
-* **인프로세스 Rust 멀티GB RAM 가속 서버 (`asb-server`)**
+* **인프로세스 Rust 멀티GB RAM 가속 서버 & 무제한 Virtual Blob 엔진 (`asb-server`)**
+  * **Chromium 500MB Blob 한도 돌파 (`AsbBigBlob` + Rust 8GB Virtual Blob Store)**: 250MB~수 GB짜리 단일 HTML 게임·대용량 ZIP/에셋 팩이 Chrome/Edge에서 `net::ERR_BLOB_OUT_OF_MEMORY`로 깨지는 현상을 브라우저 레벨에서 투명하게 해결 — 대용량 `Blob`과 `.slice()`를 Chromium 500MB `BlobMemoryController` 대신 Rust 청크 RAM 저장소(최대 8GB, O(1) 제로카피 슬라이싱, `<video>`용 HTTP Range 206 스트리밍 지원)로 자동 오프로드
   * **로컬 Twine / HTML5 게임 자동 서버**: `.html` 파일을 열거나 창에 드래그앤드롭하면 디렉터리별 **고정 로컬 포트(`18000~27999`) + 4GB RAM 캐시**로 서빙해 `file://` 제약을 없애고 **`localStorage`/`IndexedDB` 세이브를 영구 유지**
   * **로컬 웹앱(RisuBard `localhost:7777` 등) 가속 프록시**: 불변 에셋(`/api/asset/*`, `/assets/*`, `/lua/*`)과 무거운 목록/채팅 조회를 Rust RAM 캐시로 가속하고, 쓰기/삭제 시 안전 무효화 (WebSocket/SSE 제로 버퍼링 직통)
 * **3중 영구 저장 금고 (Permanent Storage Vault)**

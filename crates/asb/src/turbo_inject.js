@@ -37,6 +37,419 @@
     }
   }
 
+  // 0. ASB Unlimited Virtual Blob Engine
+  // Bypasses Chromium's hardcoded ~500 MB BlobMemoryController limit (net::ERR_BLOB_OUT_OF_MEMORY)
+  // by keeping large blobs & all .slice() views out of Chromium's BlobRegistry and serving
+  // URL.createObjectURL() slices directly from ASB's multi-GB in-process Rust RAM store.
+  (function installAsbBlobEngine() {
+    const NativeBlob = window.Blob;
+    const NativeURL = window.URL;
+    if (!NativeBlob || !NativeURL || typeof NativeURL.createObjectURL !== 'function') return;
+    const NativeCreateObjURL = NativeURL.createObjectURL.bind(NativeURL);
+    const NativeRevokeObjURL = NativeURL.revokeObjectURL.bind(NativeURL);
+    const NativeFetch = window.fetch.bind(window);
+    const NativeResponse = window.Response;
+    const textEnc = new TextEncoder();
+    const textDec = new TextDecoder();
+
+    const BLOB_NS = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+    let blobSeq = 0;
+    let urlSeq = 0;
+    let nativeBlobEstimate = 0;
+    let asbBlobCount = 0;
+    const LARGE_THRESHOLD = 4 * 1024 * 1024;   // 4 MB
+    const SPILL_THRESHOLD = 32 * 1024;          // 32 KB once native blobs pass 128 MB
+    const NATIVE_SPILL_AT = 128 * 1024 * 1024;  // 128 MB
+    const UPLOAD_BATCH = 4 * 1024 * 1024;       // 4 MB per loopback POST chunk
+
+    function normalizeMime(t) {
+      if (t == null) return '';
+      const s = String(t);
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 0x20 || c > 0x7e) return '';
+      }
+      return s.toLowerCase();
+    }
+
+    function createRoot(chunks) {
+      const offsets = new Array(chunks.length);
+      let totalLen = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        offsets[i] = totalLen;
+        totalLen += chunks[i].byteLength;
+      }
+      return {
+        id: isLocalAsbHost ? `${BLOB_NS}_${++blobSeq}` : null,
+        chunks,
+        offsets,
+        totalLen,
+        uploadStarted: false,
+      };
+    }
+
+    function ensureUploaded(root) {
+      if (!isLocalAsbHost || !root.id || root.uploadStarted) return;
+      root.uploadStarted = true;
+      (async () => {
+        try {
+          let batch = [];
+          let batchLen = 0;
+          const flush = async () => {
+            if (batchLen === 0) return;
+            let payload;
+            if (batch.length === 1) {
+              payload = batch[0];
+            } else {
+              payload = new Uint8Array(batchLen);
+              let off = 0;
+              for (let j = 0; j < batch.length; j++) {
+                payload.set(batch[j], off);
+                off += batch[j].byteLength;
+              }
+            }
+            batch = [];
+            batchLen = 0;
+            await NativeFetch(`/__asb/blob/chunk?id=${encodeURIComponent(root.id)}`, {
+              method: 'POST',
+              body: payload,
+            });
+          };
+          for (let i = 0; i < root.chunks.length; i++) {
+            const c = root.chunks[i];
+            if (c.byteLength === 0) continue;
+            if (batchLen > 0 && batchLen + c.byteLength > UPLOAD_BATCH) {
+              await flush();
+            }
+            if (c.byteLength >= UPLOAD_BATCH) {
+              for (let p = 0; p < c.byteLength; p += UPLOAD_BATCH) {
+                await NativeFetch(`/__asb/blob/chunk?id=${encodeURIComponent(root.id)}`, {
+                  method: 'POST',
+                  body: c.subarray(p, Math.min(c.byteLength, p + UPLOAD_BATCH)),
+                });
+              }
+            } else {
+              batch.push(c);
+              batchLen += c.byteLength;
+            }
+          }
+          await flush();
+          await NativeFetch(`/__asb/blob/finish?id=${encodeURIComponent(root.id)}`, {
+            method: 'POST',
+          });
+        } catch {}
+      })();
+    }
+
+    function findChunkIndex(offsets, pos) {
+      let lo = 0;
+      let hi = offsets.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (offsets[mid] <= pos) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      return Math.max(0, hi);
+    }
+
+    class AsbBigBlob extends NativeBlob {
+      constructor(root, off, len, type) {
+        super([], { type });
+        this._root = root;
+        this._off = off;
+        this._len = len;
+        this._type = type;
+        asbBlobCount++;
+      }
+
+      get size() {
+        return this._len;
+      }
+
+      get type() {
+        return this._type;
+      }
+
+      _copyRange() {
+        const out = new Uint8Array(this._len);
+        if (this._len === 0 || this._root.chunks.length === 0) return out;
+        const { chunks, offsets } = this._root;
+        let cur = this._off;
+        const end = this._off + this._len;
+        let dst = 0;
+        let ci = findChunkIndex(offsets, cur);
+        while (cur < end && ci < chunks.length) {
+          const ch = chunks[ci];
+          const cs = offsets[ci];
+          const ce = cs + ch.byteLength;
+          const takeStart = cur - cs;
+          const takeEnd = Math.min(end, ce) - cs;
+          if (takeEnd > takeStart) {
+            out.set(ch.subarray(takeStart, takeEnd), dst);
+            dst += takeEnd - takeStart;
+            cur = cs + takeEnd;
+          }
+          ci++;
+        }
+        return out;
+      }
+
+      _viewChunks() {
+        const res = [];
+        if (this._len === 0 || this._root.chunks.length === 0) return res;
+        const { chunks, offsets } = this._root;
+        let cur = this._off;
+        const end = this._off + this._len;
+        let ci = findChunkIndex(offsets, cur);
+        while (cur < end && ci < chunks.length) {
+          const ch = chunks[ci];
+          const cs = offsets[ci];
+          const ce = cs + ch.byteLength;
+          const takeStart = cur - cs;
+          const takeEnd = Math.min(end, ce) - cs;
+          if (takeEnd > takeStart) {
+            res.push(takeStart === 0 && takeEnd === ch.byteLength ? ch : ch.subarray(takeStart, takeEnd));
+            cur = cs + takeEnd;
+          }
+          ci++;
+        }
+        return res;
+      }
+
+      slice(start = 0, end = this._len, contentType = '') {
+        const len = this._len;
+        const relStart = start == null ? 0 : Number(start) || 0;
+        const relEnd = end == null ? len : Number(end) || 0;
+        const s = relStart < 0 ? Math.max(len + relStart, 0) : Math.min(relStart, len);
+        const e = relEnd < 0 ? Math.max(len + relEnd, 0) : Math.min(relEnd, len);
+        const span = Math.max(0, e - s);
+        return new AsbBigBlob(this._root, this._off + s, span, normalizeMime(contentType));
+      }
+
+      async arrayBuffer() {
+        return this._copyRange().buffer;
+      }
+
+      async bytes() {
+        return this._copyRange();
+      }
+
+      async text() {
+        return textDec.decode(this._copyRange());
+      }
+
+      stream() {
+        const views = this._viewChunks();
+        let idx = 0;
+        let off = 0;
+        const STEP = 1024 * 1024;
+        return new ReadableStream({
+          pull(controller) {
+            while (idx < views.length) {
+              const v = views[idx];
+              if (off < v.byteLength) {
+                const next = Math.min(v.byteLength, off + STEP);
+                controller.enqueue(v.slice(off, next));
+                off = next;
+                return;
+              }
+              idx++;
+              off = 0;
+            }
+            controller.close();
+          },
+        });
+      }
+
+      _toNativeBlob() {
+        return new NativeBlob(this._viewChunks(), { type: this._type });
+      }
+    }
+
+    function AsbBlobCtor(blobParts = [], options = {}) {
+      const mime = options && options.type != null ? normalizeMime(options.type) : '';
+      if (!blobParts || typeof blobParts[Symbol.iterator] !== 'function') {
+        return new NativeBlob(blobParts, options);
+      }
+      const parts = Array.isArray(blobParts) ? blobParts : Array.from(blobParts);
+      if (parts.length === 0) {
+        return new NativeBlob([], options);
+      }
+      if (parts.length === 1 && parts[0] instanceof AsbBigBlob) {
+        return parts[0].slice(0, parts[0].size, mime);
+      }
+
+      let hasAsb = false;
+      let hasForeignBlob = false;
+      let estBytes = 0;
+      for (let i = 0; i < parts.length; i++) {
+        const p = parts[i];
+        if (p instanceof AsbBigBlob) {
+          hasAsb = true;
+          estBytes += p.size;
+        } else if (p instanceof NativeBlob) {
+          hasForeignBlob = true;
+          estBytes += p.size;
+        } else if (p instanceof ArrayBuffer) {
+          estBytes += p.byteLength;
+        } else if (ArrayBuffer.isView(p)) {
+          estBytes += p.byteLength;
+        } else {
+          estBytes += String(p).length * 2;
+        }
+      }
+
+      if (hasForeignBlob) {
+        if (hasAsb) {
+          const converted = parts.map((p) => (p instanceof AsbBigBlob ? p._toNativeBlob() : p));
+          return new NativeBlob(converted, options);
+        }
+        return new NativeBlob(parts, options);
+      }
+
+      const threshold = nativeBlobEstimate >= NATIVE_SPILL_AT ? SPILL_THRESHOLD : LARGE_THRESHOLD;
+      if (!hasAsb && estBytes < threshold) {
+        nativeBlobEstimate += estBytes;
+        return new NativeBlob(parts, options);
+      }
+
+      const chunks = [];
+      for (let i = 0; i < parts.length; i++) {
+        const p = parts[i];
+        if (p instanceof AsbBigBlob) {
+          const vs = p._viewChunks();
+          for (let j = 0; j < vs.length; j++) chunks.push(vs[j]);
+        } else if (p instanceof ArrayBuffer) {
+          chunks.push(new Uint8Array(p).slice());
+        } else if (ArrayBuffer.isView(p)) {
+          chunks.push(new Uint8Array(p.buffer, p.byteOffset, p.byteLength).slice());
+        } else {
+          chunks.push(textEnc.encode(String(p)));
+        }
+      }
+      const root = createRoot(chunks);
+      if (isLocalAsbHost && root.totalLen >= LARGE_THRESHOLD) {
+        ensureUploaded(root);
+      }
+      return new AsbBigBlob(root, 0, root.totalLen, mime);
+    }
+
+    AsbBlobCtor.prototype = NativeBlob.prototype;
+    Object.defineProperty(AsbBlobCtor, Symbol.hasInstance, {
+      value: (inst) => inst instanceof NativeBlob,
+    });
+    window.Blob = AsbBlobCtor;
+
+    NativeURL.createObjectURL = function (obj) {
+      if (obj instanceof AsbBigBlob) {
+        if (isLocalAsbHost && obj._root.id) {
+          ensureUploaded(obj._root);
+          const mime = obj._type || 'application/octet-stream';
+          return `${location.origin}/__asb/blob/get?id=${encodeURIComponent(obj._root.id)}&start=${obj._off}&end=${obj._off + obj._len}&type=${encodeURIComponent(mime)}&u=${++urlSeq}`;
+        }
+        return NativeCreateObjURL(obj._toNativeBlob());
+      }
+      return NativeCreateObjURL(obj);
+    };
+
+    NativeURL.revokeObjectURL = function (url) {
+      if (typeof url === 'string' && url.includes('/__asb/blob/get?')) {
+        return;
+      }
+      return NativeRevokeObjURL(url);
+    };
+
+    if (NativeResponse) {
+      window.Response = class AsbResponse extends NativeResponse {
+        constructor(body, init) {
+          super(body instanceof AsbBigBlob ? body.stream() : body, init);
+        }
+      };
+    }
+
+    window.fetch = function (input, init) {
+      if (init && init.body instanceof AsbBigBlob) {
+        return NativeFetch(input, Object.assign({}, init, { body: init.body._copyRange() }));
+      }
+      return NativeFetch(input, init);
+    };
+
+    if (window.XMLHttpRequest && XMLHttpRequest.prototype.send) {
+      const origXhrSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function (body) {
+        return origXhrSend.call(this, body instanceof AsbBigBlob ? body._copyRange() : body);
+      };
+    }
+
+    if (window.FileReader) {
+      for (const m of ['readAsArrayBuffer', 'readAsDataURL', 'readAsText', 'readAsBinaryString']) {
+        const orig = FileReader.prototype[m];
+        if (typeof orig === 'function') {
+          FileReader.prototype[m] = function (blob, ...rest) {
+            return orig.call(this, blob instanceof AsbBigBlob ? blob._toNativeBlob() : blob, ...rest);
+          };
+        }
+      }
+    }
+
+    if (window.IDBObjectStore) {
+      function materializeForIdb(val, seen) {
+        if (val instanceof AsbBigBlob) return val._toNativeBlob();
+        if (!val || typeof val !== 'object') return val;
+        if (val instanceof NativeBlob || ArrayBuffer.isView(val) || val instanceof ArrayBuffer || val instanceof Date || val instanceof RegExp) {
+          return val;
+        }
+        if (seen.has(val)) return seen.get(val);
+        if (Array.isArray(val)) {
+          let changed = false;
+          const out = new Array(val.length);
+          seen.set(val, out);
+          for (let i = 0; i < val.length; i++) {
+            const nv = materializeForIdb(val[i], seen);
+            if (nv !== val[i]) changed = true;
+            out[i] = nv;
+          }
+          return changed ? out : val;
+        }
+        const proto = Object.getPrototypeOf(val);
+        if (proto === Object.prototype || proto === null) {
+          let changed = false;
+          const out = {};
+          seen.set(val, out);
+          const keys = Object.keys(val);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const nv = materializeForIdb(val[k], seen);
+            if (nv !== val[k]) changed = true;
+            out[k] = nv;
+          }
+          return changed ? out : val;
+        }
+        return val;
+      }
+
+      for (const m of ['put', 'add']) {
+        const orig = IDBObjectStore.prototype[m];
+        if (typeof orig === 'function') {
+          IDBObjectStore.prototype[m] = function (value, ...rest) {
+            const v = asbBlobCount > 0 ? materializeForIdb(value, new WeakMap()) : value;
+            return orig.call(this, v, ...rest);
+          };
+        }
+      }
+    }
+
+    if (isLocalAsbHost) {
+      window.addEventListener('pagehide', () => {
+        if (blobSeq > 0) {
+          try {
+            navigator.sendBeacon(`/__asb/blob/clear?ns=${encodeURIComponent(BLOB_NS + '_')}`);
+          } catch {}
+        }
+      });
+    }
+  })();
+
   const state = {
     turboCss: true,
     blurKiller: false,
@@ -782,7 +1195,8 @@
               const r = await fetch('/__asb/stats', { cache: 'no-store' });
               if (r.ok) {
                 const s = await r.json();
-                mCache.textContent = `${s.hitRate.toFixed(0)}% (${s.items}ea, ${s.usedMb.toFixed(0)}MB, +${s.servedMb.toFixed(0)}MB)`;
+                const blobInfo = s.blobMb > 0 ? ` | Blob ${s.blobMb.toFixed(0)}MB` : '';
+                mCache.textContent = `${s.hitRate.toFixed(0)}% (${s.items}ea, ${s.usedMb.toFixed(0)}MB${blobInfo})`;
                 mOs.textContent = `${s.boostedPids} child procs (HighPrio)`;
               }
             } catch {}

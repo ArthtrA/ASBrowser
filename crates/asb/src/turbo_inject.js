@@ -360,11 +360,19 @@
     };
 
     if (NativeResponse) {
-      window.Response = class AsbResponse extends NativeResponse {
-        constructor(body, init) {
-          super(body instanceof AsbBigBlob ? body.stream() : body, init);
-        }
-      };
+      // Use a Proxy on NativeResponse (NOT `class extends`) so `Response.prototype === NativeResponse.prototype`
+      // and `fetch()`'s native `Response` objects ALWAYS pass `resp instanceof Response`
+      // (required by RisuBard's plugin/iframe RPC serializer and structured clone bridges).
+      window.Response = new Proxy(NativeResponse, {
+        construct(target, args, newTarget) {
+          if (args.length > 0 && args[0] instanceof AsbBigBlob) {
+            const nextArgs = args.slice();
+            nextArgs[0] = args[0].stream();
+            return Reflect.construct(target, nextArgs, target);
+          }
+          return Reflect.construct(target, args, newTarget === window.Response ? target : newTarget);
+        },
+      });
     }
 
     window.fetch = function (input, init) {
@@ -978,7 +986,9 @@
       if (hoverHideTimer) { clearTimeout(hoverHideTimer); hoverHideTimer = null; }
       state.addrOpen = false;
       addrbar.classList.remove('open');
-      addrInput.blur();
+      if (shadow.activeElement === addrInput) {
+        addrInput.blur();
+      }
     }
 
     function scheduleAutoHide() {
@@ -1007,6 +1017,7 @@
     }
 
     addrInput.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         submitAddress();
@@ -1147,6 +1158,7 @@
     };
 
     window.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if ((e.ctrlKey && e.key.toLowerCase() === 'l') || (e.altKey && e.key.toLowerCase() === 'd') || e.key === 'F6') {
         e.preventDefault();
         if (state.addrOpen && shadow.activeElement === addrInput) {

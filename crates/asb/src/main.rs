@@ -17,11 +17,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+#[cfg(windows)]
+use tao::platform::windows::WindowExtWindows;
 use tao::window::WindowBuilder;
 use tracing::{info, warn};
 use wry::{DragDropEvent, WebViewBuilder};
 #[cfg(windows)]
-use wry::WebViewBuilderExtWindows;
+use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
 const HOME_HTML: &str = include_str!("home.html");
 const WARN_HTML: &str = include_str!("warn.html");
@@ -35,6 +37,10 @@ enum UserEvent {
     PickFile,
     GoHome,
     SnapshotNow,
+    SyncImeFocus {
+        force: bool,
+    },
+    SyncImePosition,
     DownloadDone {
         filename: String,
         dir: String,
@@ -60,6 +66,7 @@ struct CliConfig {
     v8_heap_mb: usize,
     debug_port: Option<u16>,
     uncapped_fps: bool,
+    use_tsf_ime: bool,
 }
 
 /// Generates an unforgeable 128-bit per-session random IPC token using OS CSPRNG
@@ -90,6 +97,7 @@ fn parse_cli() -> CliConfig {
         v8_heap_mb: 16384,
         debug_port: None,
         uncapped_fps: false,
+        use_tsf_ime: false,
     };
 
     let mut args = std::env::args().skip(1);
@@ -146,6 +154,9 @@ fn parse_cli() -> CliConfig {
             "--uncapped" => {
                 cfg.uncapped_fps = true;
             }
+            "--tsf-ime" => {
+                cfg.use_tsf_ime = true;
+            }
             "--debug-port" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
                     cfg.debug_port = Some(v);
@@ -187,7 +198,14 @@ fn build_unleashed_chromium_args(cfg: &CliConfig) -> String {
         format!("--force-gpu-mem-available-mb={}", cfg.vram_mb),
         format!("--num-raster-threads={}", cfg.raster_threads),
         "--enable-features=CanvasOopRasterization,ParallelDownloading,VaapiVideoDecoder".to_string(),
-        "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,TabFreeze,QuickIntensiveWakeUpThrottlingAfterLoading".to_string(),
+        if cfg.use_tsf_ime {
+            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,TabFreeze,QuickIntensiveWakeUpThrottlingAfterLoading".to_string()
+        } else {
+            // Disable Chromium's out-of-process TSF IME bridge by default to prevent the
+            // Windows 10/11 Korean/CJK floating top-left (0,0) composition box & delayed
+            // commit bug in WebView2; Chromium cleanly falls back to inline IMM32.
+            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,TabFreeze,QuickIntensiveWakeUpThrottlingAfterLoading,TSFImeSupport".to_string()
+        },
         format!(
             "--js-flags=\"--max-old-space-size={} --max-semi-space-size=128 --expose-gc\"",
             cfg.v8_heap_mb
@@ -291,6 +309,97 @@ fn open_html_file_dialog() -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn open_html_file_dialog() -> Option<PathBuf> {
     None
+}
+
+#[cfg(windows)]
+mod win_ime {
+    use super::UserEvent;
+    use tao::event_loop::EventLoopProxy;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO, WM_DESTROY,
+        WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_IME_STARTCOMPOSITION,
+    };
+
+    const ASB_IME_SUBCLASS_ID: usize = 0x4153_4201;
+
+    unsafe extern "system" fn ime_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        uid_subclass: usize,
+        dw_ref_data: usize,
+    ) -> LRESULT {
+        let proxy_ptr = dw_ref_data as *mut EventLoopProxy<UserEvent>;
+        if !proxy_ptr.is_null() {
+            match msg {
+                WM_IME_STARTCOMPOSITION => {
+                    // Outer tao host window should never own an IME composition session;
+                    // defer focus immediately into WebView2's inner Chromium HWND.
+                    let _ = (*proxy_ptr).send_event(UserEvent::SyncImeFocus { force: true });
+                }
+                WM_EXITSIZEMOVE | WM_DISPLAYCHANGE => {
+                    let _ = (*proxy_ptr).send_event(UserEvent::SyncImePosition);
+                }
+                WM_DESTROY => {
+                    let _ = RemoveWindowSubclass(hwnd, Some(ime_subclass_proc), uid_subclass);
+                    drop(Box::from_raw(proxy_ptr));
+                    return DefSubclassProc(hwnd, msg, wparam, lparam);
+                }
+                _ => {}
+            }
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    pub fn install_subclass(parent_hwnd: isize, proxy: EventLoopProxy<UserEvent>) {
+        let boxed = Box::into_raw(Box::new(proxy));
+        unsafe {
+            let ok = SetWindowSubclass(
+                parent_hwnd as HWND,
+                Some(ime_subclass_proc),
+                ASB_IME_SUBCLASS_ID,
+                boxed as usize,
+            );
+            if ok == 0 {
+                drop(Box::from_raw(boxed));
+            }
+        }
+    }
+
+    /// Returns `true` only if ASB is the foreground window AND Win32 keyboard focus is
+    /// currently trapped on the outer `tao` / `WRY_WEBVIEW` wrapper rather than inside
+    /// Chromium's inner `Chrome_RenderWidgetHostHWND` (so active Korean IME composition
+    /// inside the page is never disrupted).
+    pub fn should_refocus_webview(parent_hwnd: isize) -> bool {
+        unsafe {
+            let parent = parent_hwnd as HWND;
+            if GetForegroundWindow() != parent {
+                return false;
+            }
+            let mut gui: GUITHREADINFO = std::mem::zeroed();
+            gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(0, &mut gui) == 0 {
+                return false;
+            }
+            let focused = gui.hwndFocus;
+            if focused.is_null() || focused == parent {
+                return true;
+            }
+            let mut buf = [0u16; 128];
+            let len = GetClassNameW(focused, buf.as_mut_ptr(), buf.len() as i32);
+            if len <= 0 {
+                return true;
+            }
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            if cls.starts_with("Chrome_") {
+                return false;
+            }
+            true
+        }
+    }
 }
 
 struct AsbRouter {
@@ -602,6 +711,7 @@ fn main() {
     let proxy_ipc = event_loop.create_proxy();
     let proxy_dnd = event_loop.create_proxy();
     let proxy_dl = event_loop.create_proxy();
+    let proxy_ime = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
         .with_title(&initial_title)
@@ -713,9 +823,12 @@ fn main() {
             .build(&window)
             .expect("Failed to initialize ASB WebView2 runtime"),
     );
-    if let Some(ref wv) = webview {
-        let _ = wv.focus();
+
+    #[cfg(windows)]
+    {
+        win_ime::install_subclass(window.hwnd(), event_loop.create_proxy());
     }
+    let _ = proxy_ime.send_event(UserEvent::SyncImeFocus { force: true });
 
     router.log("INFO", "HOST", &format!("ASB live -> {initial_url}"));
     info!(url = %initial_url, "ASB live");
@@ -731,16 +844,16 @@ fn main() {
                 window.set_title(&title);
                 if let Some(ref wv) = webview {
                     let _ = wv.load_url(&url);
-                    let _ = wv.focus();
                 }
+                let _ = proxy_ime.send_event(UserEvent::SyncImeFocus { force: true });
             }
             Event::UserEvent(UserEvent::ProceedExternal(target)) => {
                 let (url, title) = router.resolve_address_input(&target, true);
                 window.set_title(&title);
                 if let Some(ref wv) = webview {
                     let _ = wv.load_url(&url);
-                    let _ = wv.focus();
                 }
+                let _ = proxy_ime.send_event(UserEvent::SyncImeFocus { force: true });
             }
             Event::UserEvent(UserEvent::OpenLocalFile(path)) => {
                 let url = router.resolve_local_file(&path);
@@ -754,8 +867,8 @@ fn main() {
                 window.set_title(&format!("ASB — {label}"));
                 if let Some(ref wv) = webview {
                     let _ = wv.load_url(&url);
-                    let _ = wv.focus();
                 }
+                let _ = proxy_ime.send_event(UserEvent::SyncImeFocus { force: true });
             }
             Event::UserEvent(UserEvent::PickFile) => {
                 if let Some(path) = open_html_file_dialog() {
@@ -770,15 +883,41 @@ fn main() {
                     window.set_title(&format!("ASB — {label}"));
                     if let Some(ref wv) = webview {
                         let _ = wv.load_url(&url);
-                        let _ = wv.focus();
                     }
                 }
+                let _ = proxy_ime.send_event(UserEvent::SyncImeFocus { force: true });
             }
             Event::UserEvent(UserEvent::GoHome) => {
                 window.set_title("ASB");
                 if let Some(ref wv) = webview {
                     let _ = wv.load_url(&router.home_url);
-                    let _ = wv.focus();
+                }
+                let _ = proxy_ime.send_event(UserEvent::SyncImeFocus { force: true });
+            }
+            Event::UserEvent(UserEvent::SyncImePosition) => {
+                #[cfg(windows)]
+                if let Some(ref wv) = webview {
+                    unsafe {
+                        let _ = wv.controller().NotifyParentWindowPositionChanged();
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::SyncImeFocus { force }) => {
+                if let Some(ref wv) = webview {
+                    #[cfg(windows)]
+                    {
+                        unsafe {
+                            let _ = wv.controller().NotifyParentWindowPositionChanged();
+                        }
+                        if force || win_ime::should_refocus_webview(window.hwnd()) {
+                            let _ = wv.focus();
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = force;
+                        let _ = wv.focus();
+                    }
                 }
             }
             Event::UserEvent(UserEvent::SnapshotNow) => {
@@ -848,9 +987,15 @@ fn main() {
                 event: WindowEvent::Focused(true),
                 ..
             } => {
-                if let Some(ref wv) = webview {
-                    let _ = wv.focus();
-                }
+                // Defer WebView focus sync to the next message-loop tick so Windows finishes
+                // native window activation & IME thread attachment before we touch focus.
+                let _ = proxy_ime.send_event(UserEvent::SyncImeFocus { force: false });
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_) | WindowEvent::Moved(_),
+                ..
+            } => {
+                let _ = proxy_ime.send_event(UserEvent::SyncImePosition);
             }
             _ => {}
         }

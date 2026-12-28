@@ -21,6 +21,9 @@
   * **NTFS 하드링크 5세대 자동 스냅샷 (`data\snapshots\`)**: 종료 시마다(또는 `F1` HUD의 `Snapshot` 버튼으로 수동) IndexedDB·LocalStorage를 추가 디스크 용량을 거의 쓰지 않는 NTFS 하드링크로 1초 이내 백업. DB가 꼬여도 `ASB.exe --restore-latest`로 직전 정상 상태로 즉시 복구
 * **다운로드 관리**
   * 웹앱에서 내보낸 백업/봇/세이브 파일은 기본적으로 Windows 기본 **`다운로드` 폴더(`%USERPROFILE%\Downloads`)**에 저장되며, 동일 파일명 자동 번호 부여 및 화면 우측 하단 알림 토스트 표시 (`--download-dir`로 변경 가능)
+* **Windows 한글/CJK IME 안정화 (`asb`)**
+  * WebView2 아웃오브프로세스 TSF 브릿지에서 흔히 발생하는 **한글 조합창 좌상단 `(0,0)` 이탈 및 1글자 지연 입력 버그**를 해결하기 위해 기본 인라인 IMM32 모드(`--disable-features=...,TSFImeSupport`, 필요 시 `--tsf-ime`로 복원 가능) 적용
+  * `WM_SETFOCUS` 동기 이중 `MoveFocus` 제거 + 지연 포커스 동기화, `WM_SIZE`/`WM_EXITSIZEMOVE` 시 `NotifyParentWindowPositionChanged()` 동기화, 호스트 창 `WM_IME_STARTCOMPOSITION` 가드 및 JS `isComposing` 가드 적용
 * **몰입형 풀스크린 UI**
   * 콘솔창 없는 순수 Windows GUI 실행 파일 (`ASB.exe`)
   * 기본 다크 미니멀 배경화면 홈 (`ASB.exe` 옆에 `wallpaper.png`/`jpg`/`webp`를 두면 커스텀 배경화면 적용)
@@ -54,6 +57,7 @@
 # 메모리/GPU/디버거 튜닝 옵션
 .\ASB.exe --ram-mb 8192 --vram-mb 6144 --raster-threads 12 --v8-heap-mb 16384
 .\ASB.exe --debug-port 9222   # 필요 시 로컬 CDP 원격 디버깅 활성화
+.\ASB.exe --tsf-ime           # (선택) 기본 IMM32 대신 Windows TSF IME 강제 사용
 
 # 영구 저장 금고(Vault) & 다운로드 폴더 옵션
 .\ASB.exe --restore-latest                   # 직전 정상 스냅샷으로 IndexedDB/LocalStorage 즉시 복구

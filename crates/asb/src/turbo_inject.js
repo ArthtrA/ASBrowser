@@ -871,6 +871,7 @@
                placeholder="URL (예: localhost:7777, https://...) 또는 로컬 HTML 파일 경로 입력 후 Enter" />
         <button class="nav-btn" id="nav-go" title="이동">열기</button>
         <button class="nav-btn" id="nav-file" title="로컬 HTML/Twine 파일 선택">파일</button>
+        <button class="nav-btn" id="nav-fs" title="전체화면 전환 (F11 / Alt+Enter)">⛶</button>
         <button class="nav-btn" id="nav-hud" title="HUD 토글 (F1)">HUD</button>
         <button class="nav-btn" id="nav-log" title="로그 창 토글 (F2)">Logs</button>
       </div>
@@ -943,8 +944,37 @@
     const btnClear = shadow.getElementById('btn-clear');
     const btnSnap = shadow.getElementById('btn-snap');
     const toastEl = shadow.getElementById('asb-toast');
+    const navFs = shadow.getElementById('nav-fs');
     const navHud = shadow.getElementById('nav-hud');
     const navLog = shadow.getElementById('nav-log');
+
+    let isWindowFullscreen = false;
+    let manualFullscreen = false;
+    function syncFullscreenUi(enabled) {
+      isWindowFullscreen = !!enabled;
+      navFs.classList.toggle('on', isWindowFullscreen);
+      topTrigger.style.display = isWindowFullscreen ? 'none' : 'block';
+      if (isWindowFullscreen) {
+        closeAddrBar();
+      }
+    }
+    window.addEventListener('__asb_fullscreen', (e) => {
+      syncFullscreenUi(!!(e && e.detail));
+    });
+
+    function toggleFullscreen() {
+      manualFullscreen = !isWindowFullscreen;
+      sendIpc({ cmd: 'toggle_fullscreen' });
+    }
+
+    document.addEventListener('fullscreenchange', () => {
+      const hasFsEl = !!document.fullscreenElement;
+      if (hasFsEl) {
+        sendIpc({ cmd: 'set_fullscreen', enabled: true });
+      } else if (!manualFullscreen) {
+        sendIpc({ cmd: 'set_fullscreen', enabled: false });
+      }
+    });
 
     let toastTimer = null;
     function showToast(msg) {
@@ -968,6 +998,7 @@
     let hoverHideTimer = null;
 
     function openAddrBar(focusInput = false) {
+      if (isWindowFullscreen) return;
       if (hoverHideTimer) { clearTimeout(hoverHideTimer); hoverHideTimer = null; }
       state.addrOpen = true;
       addrbar.classList.add('open');
@@ -1000,7 +1031,9 @@
       }, 320);
     }
 
-    topTrigger.addEventListener('mouseenter', () => openAddrBar(false));
+    topTrigger.addEventListener('mouseenter', () => {
+      if (!isWindowFullscreen) openAddrBar(false);
+    });
     addrbar.addEventListener('mouseenter', () => {
       if (hoverHideTimer) { clearTimeout(hoverHideTimer); hoverHideTimer = null; }
     });
@@ -1083,6 +1116,10 @@
       if (state.logsOpen) renderLogs();
     }
 
+    navFs.onclick = () => {
+      closeAddrBar();
+      toggleFullscreen();
+    };
     navHud.onclick = toggleHud;
     navLog.onclick = toggleLogs;
     btnLogs.onclick = toggleLogs;
@@ -1168,6 +1205,9 @@
         }
       } else if (e.key === 'Escape' && state.addrOpen) {
         closeAddrBar();
+      } else if (e.key === 'F11' || (e.altKey && e.key === 'Enter' && !e.ctrlKey && !e.shiftKey)) {
+        e.preventDefault();
+        toggleFullscreen();
       } else if (e.key === 'F1') {
         e.preventDefault();
         toggleHud();
@@ -1237,6 +1277,7 @@
     imgObserver.observe(document.documentElement, { childList: true, subtree: true });
     mountAsbOverlay();
     bindWarningPageButtons();
+    sendIpc({ cmd: 'query_fullscreen' });
     if (navigator.storage && typeof navigator.storage.persist === 'function') {
       navigator.storage
         .persist()

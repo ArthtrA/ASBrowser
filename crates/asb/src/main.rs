@@ -19,7 +19,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 #[cfg(windows)]
 use tao::platform::windows::WindowExtWindows;
-use tao::window::WindowBuilder;
+use tao::window::{Fullscreen, WindowBuilder};
 use tracing::{info, warn};
 use wry::{DragDropEvent, WebViewBuilder};
 #[cfg(windows)]
@@ -37,6 +37,9 @@ enum UserEvent {
     PickFile,
     GoHome,
     SnapshotNow,
+    ToggleFullscreen,
+    SetFullscreen(bool),
+    QueryFullscreen,
     SyncImeFocus {
         force: bool,
     },
@@ -67,6 +70,7 @@ struct CliConfig {
     debug_port: Option<u16>,
     uncapped_fps: bool,
     use_tsf_ime: bool,
+    start_fullscreen: bool,
 }
 
 /// Generates an unforgeable 128-bit per-session random IPC token using OS CSPRNG
@@ -98,6 +102,7 @@ fn parse_cli() -> CliConfig {
         debug_port: None,
         uncapped_fps: false,
         use_tsf_ime: false,
+        start_fullscreen: false,
     };
 
     let mut args = std::env::args().skip(1);
@@ -156,6 +161,9 @@ fn parse_cli() -> CliConfig {
             }
             "--tsf-ime" => {
                 cfg.use_tsf_ime = true;
+            }
+            "--fullscreen" | "-f" => {
+                cfg.start_fullscreen = true;
             }
             "--debug-port" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
@@ -713,9 +721,13 @@ fn main() {
     let proxy_dl = event_loop.create_proxy();
     let proxy_ime = event_loop.create_proxy();
 
-    let window = WindowBuilder::new()
+    let mut win_builder = WindowBuilder::new()
         .with_title(&initial_title)
-        .with_inner_size(LogicalSize::new(1600.0, 960.0))
+        .with_inner_size(LogicalSize::new(1600.0, 960.0));
+    if cfg.start_fullscreen {
+        win_builder = win_builder.with_fullscreen(Some(Fullscreen::Borderless(None)));
+    }
+    let window = win_builder
         .build(&event_loop)
         .expect("Failed to create ASB window");
 
@@ -793,6 +805,17 @@ fn main() {
                 }
                 Some("snapshot") => {
                     let _ = proxy_ipc.send_event(UserEvent::SnapshotNow);
+                }
+                Some("toggle_fullscreen") => {
+                    let _ = proxy_ipc.send_event(UserEvent::ToggleFullscreen);
+                }
+                Some("set_fullscreen") => {
+                    if let Some(en) = v.get("enabled").and_then(|b| b.as_bool()) {
+                        let _ = proxy_ipc.send_event(UserEvent::SetFullscreen(en));
+                    }
+                }
+                Some("query_fullscreen") => {
+                    let _ = proxy_ipc.send_event(UserEvent::QueryFullscreen);
                 }
                 _ => {}
             }
@@ -936,6 +959,50 @@ fn main() {
                     let js = format!(
                         "window.dispatchEvent(new CustomEvent('__asb_toast', {{ detail: {} }}));",
                         serde_json::to_string(&msg).unwrap_or_else(|_| "\"OK\"".into())
+                    );
+                    let _ = wv.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(UserEvent::ToggleFullscreen) => {
+                let next = window.fullscreen().is_none();
+                window.set_fullscreen(if next {
+                    Some(Fullscreen::Borderless(None))
+                } else {
+                    None
+                });
+                let _ = proxy_ime.send_event(UserEvent::SyncImePosition);
+                if let Some(ref wv) = webview {
+                    let js = format!(
+                        "window.dispatchEvent(new CustomEvent('__asb_fullscreen', {{ detail: {} }}));",
+                        if next { "true" } else { "false" }
+                    );
+                    let _ = wv.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(UserEvent::SetFullscreen(enabled)) => {
+                let is_fs = window.fullscreen().is_some();
+                if is_fs != enabled {
+                    window.set_fullscreen(if enabled {
+                        Some(Fullscreen::Borderless(None))
+                    } else {
+                        None
+                    });
+                    let _ = proxy_ime.send_event(UserEvent::SyncImePosition);
+                }
+                if let Some(ref wv) = webview {
+                    let js = format!(
+                        "window.dispatchEvent(new CustomEvent('__asb_fullscreen', {{ detail: {} }}));",
+                        if enabled { "true" } else { "false" }
+                    );
+                    let _ = wv.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(UserEvent::QueryFullscreen) => {
+                let is_fs = window.fullscreen().is_some();
+                if let Some(ref wv) = webview {
+                    let js = format!(
+                        "window.dispatchEvent(new CustomEvent('__asb_fullscreen', {{ detail: {} }}));",
+                        if is_fs { "true" } else { "false" }
                     );
                     let _ = wv.evaluate_script(&js);
                 }

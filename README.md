@@ -37,6 +37,7 @@
 | :--- | :--- |
 | **`Ctrl+L`** / **`Alt+D`** / **`F6`** / **화면 최상단 마우스 오버** | 접이식 주소창 열기/닫기 |
 | **주소창 `파일` 버튼** 또는 **`.html` 파일 드래그앤드롭** | Twine / 로컬 HTML5 웹게임 즉시 실행 |
+| **`F11`** / **`Alt+Enter`** / **주소창 `⛶` 버튼** | 보더리스 전체화면 전환 (웹앱/게임의 HTML5 전체화면 API도 자동 연동) |
 | **`F1`** | 실시간 성능 HUD 토글 (FPS, 1% Low, DOM/IMG, V8 Heap, RAM 캐시, EcoQoS) |
 | **`F2`** | 실시간 로그 콘솔 토글 (`asb.log` 파일에도 자동 기록) |
 | **`F12`** | Chromium DevTools 열기 |
@@ -46,6 +47,7 @@
 ```powershell
 # 기본 실행 (ASB 홈 화면)
 .\ASB.exe
+.\ASB.exe --fullscreen        # 보더리스 전체화면으로 바로 시작
 
 # 로컬 Twine / HTML5 게임 바로 열기
 .\ASB.exe "E:\Games\MyTwineGame\index.html"

@@ -1,6 +1,6 @@
 # ASB — High-Performance Web App Runtime Browser
 
-**ASB**는 일반 웹서핑(탭·확장·동기화·절전)을 위한 브라우저가 아니라, **무거운 웹 기반 프로그램(RisuAI/RisuBard, Twine/HTML5 웹게임, 로컬 웹앱 등)을 고사양 게임처럼 하드웨어 리미트를 풀어 실행**하는 Windows용 경량 고성능 웹 런타임 브라우저입니다.
+**ASB**는 일반 웹서핑(탭·확장·동기화·절전)을 위한 브라우저가 아니라, **무거운 웹 기반 프로그램을 고사양 게임처럼 하드웨어 리미트를 풀어 실행**하는 Windows용 경량 고성능 웹 런타임 브라우저입니다.
 
 ---
 
@@ -13,10 +13,10 @@
   * 백그라운드/창 가림 타이머 스로틀링, 확장프로그램, 동기화 오버헤드 제거
 * **인프로세스 Rust 멀티GB RAM 가속 서버 & 무제한 Virtual Blob 엔진 (`asb-server`)**
   * **Chromium 500MB Blob 한도 돌파 (`AsbBigBlob` + Rust 8GB Virtual Blob Store)**: 250MB~수 GB짜리 단일 HTML 게임·대용량 ZIP/에셋 팩이 Chrome/Edge에서 `net::ERR_BLOB_OUT_OF_MEMORY`로 깨지는 현상을 브라우저 레벨에서 투명하게 해결 — 대용량 `Blob`과 `.slice()`를 Chromium 500MB `BlobMemoryController` 대신 Rust 청크 RAM 저장소(최대 8GB, O(1) 제로카피 슬라이싱, `<video>`용 HTTP Range 206 스트리밍 지원)로 자동 오프로드
-  * **로컬 Twine / HTML5 게임 자동 서버**: `.html` 파일을 열거나 창에 드래그앤드롭하면 디렉터리별 **고정 로컬 포트(`18000~27999`) + 4GB RAM 캐시**로 서빙해 `file://` 제약을 없애고 **`localStorage`/`IndexedDB` 세이브를 영구 유지**
-  * **로컬 웹앱(RisuBard `localhost:7777` 등) 가속 프록시**: 불변 에셋(`/api/asset/*`, `/assets/*`, `/lua/*`)과 무거운 목록/채팅 조회를 Rust RAM 캐시로 가속하고, 쓰기/삭제 시 안전 무효화 (WebSocket/SSE 제로 버퍼링 직통)
+  * **로컬 HTML5 자동 서버**: `.html` 파일을 열거나 창에 드래그앤드롭하면 디렉터리별 **고정 로컬 포트(`18000~27999`) + 4GB RAM 캐시**로 서빙해 `file://` 제약을 없애고 **`localStorage`/`IndexedDB` 세이브를 영구 유지**
+  * **로컬 웹앱 가속 프록시**: 불변 에셋(`/api/asset/*`, `/assets/*`, `/lua/*`)과 무거운 목록/채팅 조회를 Rust RAM 캐시로 가속하고, 쓰기/삭제 시 안전 무효화 (WebSocket/SSE 제로 버퍼링 직통)
 * **3중 영구 저장 금고 (Permanent Storage Vault)**
-  * **포터블 저장소 (`ASB.exe` 옆 `data\Profile`)**: RisuAI(`risuai.net`), Twine 등의 IndexedDB·LocalStorage·OPFS 데이터를 OS 임시 폴더가 아닌 실행 파일 옆 고정 폴더에 저장해 폴더 통째로 백업·이동 가능 (`--data-dir`로 변경 가능)
+  * **포터블 저장소 (`ASB.exe` 옆 `data\Profile`)**: IndexedDB·LocalStorage·OPFS 데이터를 OS 임시 폴더가 아닌 실행 파일 옆 고정 폴더에 저장해 폴더 통째로 백업·이동 가능 (`--data-dir`로 변경 가능)
   * **자동 삭제 방지 (Persistent Storage)**: `--unlimited-storage` + 페이지 로드 시 `navigator.storage.persist()` 자동 승격으로 디스크 여유 부족 시 브라우저가 임의로 저장소를 비우는 현상(LRU Eviction) 방지
   * **NTFS 하드링크 5세대 자동 스냅샷 (`data\snapshots\`)**: 종료 시마다(또는 `F1` HUD의 `Snapshot` 버튼으로 수동) IndexedDB·LocalStorage를 추가 디스크 용량을 거의 쓰지 않는 NTFS 하드링크로 1초 이내 백업. DB가 꼬여도 `ASB.exe --restore-latest`로 직전 정상 상태로 즉시 복구
 * **다운로드 관리**
@@ -49,11 +49,11 @@
 .\ASB.exe
 .\ASB.exe --fullscreen        # 보더리스 전체화면으로 바로 시작
 
-# 로컬 Twine / HTML5 게임 바로 열기
-.\ASB.exe "E:\Games\MyTwineGame\index.html"
+# 로컬 HTML5 바로 열기
+.\ASB.exe "D:\Files\index.html"
 
 # 임의의 URL 또는 로컬 서버 바로 열기
-.\ASB.exe "http://localhost:7777"
+.\ASB.exe "http://localhost:1234"
 .\ASB.exe "https://example.com"
 
 # 메모리/GPU/디버거 튜닝 옵션
@@ -77,7 +77,7 @@
 ASB/
 ├── crates/
 │   ├── asb-core/      # Windows OS 고우선순위, 1ms 타이머, 자식 프로세스 EcoQoS 해제
-│   ├── asb-server/    # 4GB RAM LRU 캐시 프록시, 로컬 Twine 고정포트 정적 서버, 실시간 로그 버퍼
+│   ├── asb-server/    # 4GB RAM LRU 캐시 프록시, 로컬 고정포트 정적 서버, 실시간 로그 버퍼
 │   └── asb/           # ASB.exe GUI 바이너리, 배경화면 홈, 접이식 주소창, 파일 다이얼로그, HUD/로그
 └── .github/workflows/ # GitHub Actions CI & Windows 릴리즈 자동 패키징
 ```
@@ -102,7 +102,7 @@ cargo build --release -p asb
 
 ASB는 Chromium 프로세스 샌드박스·Site Isolation·HTTPS 검증을 유지하며, 내부 IPC는 세션별 128-bit 비밀 토큰으로 보호되고 내부 API(`/__asb/*`)는 루프백 동일 출처로만 제한됩니다.
 
-다만 **신뢰할 수 있는 로컬 웹앱·웹게임의 최대 성능**에 초점을 맞추었기 때문에 일반 온라인 웹서핑에는 적합하지 않습니다:
+다만 **신뢰할 수 있는 로컬 웹앱의 최대 성능**에 초점을 맞추었기 때문에 일반 온라인 웹서핑에는 적합하지 않습니다:
 * 피싱·악성 URL 차단(Safe Browsing) 및 광고/추적 차단 확장 기능이 없습니다.
 * 프로세스 고우선순위(`HIGH_PRIORITY_CLASS`, EcoQoS 해제)와 대용량 메모리 한도가 적용되어 있어, 악성 외부 스크립트가 PC 자원을 일반 브라우저보다 강하게 점유할 수 있습니다.
 * 외부 온라인 웹사이트로 이동할 때는 최초 1회 경고 화면이 표시되며, 주소창에 `⚠ 외부 웹` 배지가 유지됩니다. 금융·계정 로그인 등 일반 웹서핑은 Chrome/Firefox/Edge 사용을 권장합니다.
